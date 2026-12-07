@@ -7,6 +7,59 @@ const isPromiseLike = (x: unknown): x is PromiseLike<unknown> =>
 
 type Unsubscribe = () => void
 
+type StorageWriteOperation = () => void | PromiseLike<void>
+
+/**
+ * Serializes storage writes for one atom (and thus one storage key) in call
+ * order. Synchronous operations run immediately, so sync storages keep their
+ * synchronous write result; asynchronous operations are chained so a slower
+ * earlier write can never land after a newer one and overwrite it. Separate
+ * atoms/keys own separate queues and never wait for each other.
+ */
+function createStorageWriteQueue(): (
+  operation: StorageWriteOperation,
+) => void | Promise<void> {
+  let tail: Promise<void> | undefined
+
+  const track = (chain: Promise<void>) => {
+    tail = chain
+    void chain.then(
+      () => {
+        if (tail === chain) {
+          tail = undefined
+        }
+      },
+      () => {
+        if (tail === chain) {
+          tail = undefined
+        }
+      },
+    )
+  }
+
+  return (operation) => {
+    if (tail === undefined) {
+      const result = operation()
+      if (isPromiseLike(result)) {
+        const chain = Promise.resolve(result).then(
+          () => undefined,
+          () => undefined,
+        )
+        track(chain)
+        return result as Promise<void>
+      }
+      return result
+    }
+    const queued = tail.then(() => operation())
+    const chain = queued.then(
+      () => undefined,
+      () => undefined,
+    )
+    track(chain)
+    return queued as Promise<void>
+  }
+}
+
 type Subscribe<Value> = (
   key: string,
   callback: (value: Value) => void,
@@ -220,6 +273,7 @@ export function atomWithStorage<Value>(
   options?: { getOnInit?: boolean },
 ) {
   const getOnInit = options?.getOnInit
+  const enqueueStorageWrite = createStorageWriteQueue()
   const baseAtom = atom(
     getOnInit
       ? (storage.getItem(key, initialValue) as Value | Promise<Value>)
@@ -248,16 +302,16 @@ export function atomWithStorage<Value>(
           : update
       if (nextValue === RESET) {
         set(baseAtom, initialValue)
-        return storage.removeItem(key)
+        return enqueueStorageWrite(() => storage.removeItem(key))
       }
       if (isPromiseLike(nextValue)) {
         return nextValue.then((resolvedValue) => {
           set(baseAtom, resolvedValue)
-          return storage.setItem(key, resolvedValue)
+          return enqueueStorageWrite(() => storage.setItem(key, resolvedValue))
         })
       }
       set(baseAtom, nextValue)
-      return storage.setItem(key, nextValue)
+      return enqueueStorageWrite(() => storage.setItem(key, nextValue))
     },
   )
 
